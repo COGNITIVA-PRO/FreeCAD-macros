@@ -1,0 +1,1468 @@
+"""
+Extract shapes from an SVG file, a sketch or any other object
+(solid, surface, wire or mesh) into a new sketch.
+
+Order of operations: read source -> find outer contour -> size (original, or fitted to the X/Y limits) -> merge/angle -> scale -> merge/angle again -> center -> fit arcs (optional) -> constrain.
+
+Last modified: Dec, 30, 2026
+"""
+import math
+import os
+import re
+import xml.etree.ElementTree as ET
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+import Sketcher
+
+try:
+    from PySide6 import QtWidgets
+except ImportError:
+    from PySide2 import QtWidgets
+
+# ---------------- CONFIGURATION ----------------
+FLATNESS_MM = 0.15              # Curve resolution in the final sketch
+SNAP_MM = 0.05                  # Gaps up to this size are treated as connected
+DEFAULT_MAX_BEND_DEG = 8.0      # Most curvature one merged segment may replace
+ADD_BOUNDING_BOX = True         # Construction rectangle when both X and Y are given
+CURVE_STEPS = 48                # Samples per SVG curve before thinning
+OUTLINE_TOL_MM = 0.01           # Accuracy of outlines taken from 3D objects
+ARC_TOL_MM = 0.02               # Farthest an outline point may be from a fitted arc
+ARC_MAX_STEP_DEG = 20.0         # Coarser corners than this stay as straight lines
+ARC_MIN_SEGMENTS = 4            # Fewest line segments that can become one arc
+FEATURE_ANGLE_DEG = 25.0        # 3D surfaces meeting more sharply than this make an edge
+VISIBLE_STEP_MM = 0.2           # Resolution of the hidden-line test on 3D objects
+# -----------------------------------------------
+
+UNIT_TO_MM = {"mm": 1.0, "cm": 10.0, "in": 25.4}
+
+# Viewing direction -> (axis used as sketch X, axis used as sketch Y)
+VIEWS = {"Top (XY)": (0, 1), "Front (XZ)": (0, 2), "Right (YZ)": (1, 2)}
+
+# Reference objects that are never offered as a source
+HELPER_TYPES = {"App::Origin", "App::Plane", "App::Line", "App::Point",
+                "PartDesign::Plane", "PartDesign::Line", "PartDesign::Point",
+                "PartDesign::CoordinateSystem"}
+
+NUMBER = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
+IDENTITY = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+SKIPPED_TAGS = {"defs", "clipPath", "mask", "symbol", "pattern", "marker", "metadata"}
+
+# ================= USER INTERFACE =================
+def is_usable_object(obj):
+    """True for anything with a mesh or a shape that isn't a helper."""
+    if obj.TypeId in HELPER_TYPES:
+        return False
+    if obj.isDerivedFrom("Mesh::Feature"):
+        return obj.Mesh.CountFacets > 0
+    try:
+        shape = Part.getShape(obj)
+        return not shape.isNull() and bool(shape.Edges)
+    except Exception:
+        return False
+
+
+def is_sketch(obj):
+    return obj.isDerivedFrom("Sketcher::SketchObject")
+
+
+def find_objects():
+    doc = App.ActiveDocument
+    if not doc:
+        return []
+    found = [o for o in doc.Objects if is_usable_object(o)]
+    # Visible objects first
+    return sorted(found, key=lambda o: not getattr(o, "Visibility", True))
+
+
+def prompt_parameters():
+    """Show one dialog with every setting. Returns a dict, or None if cancelled."""
+    objects = find_objects()
+    dialog = QtWidgets.QDialog(Gui.getMainWindow())
+    dialog.setWindowTitle("Extract Shapes")
+    dialog.setMinimumWidth(460)
+    form = QtWidgets.QFormLayout(dialog)
+
+    use_svg = QtWidgets.QRadioButton("Extract from an SVG file")
+    use_object = QtWidgets.QRadioButton("Extract from an object in this project")
+    path_edit = QtWidgets.QLineEdit()
+    browse = QtWidgets.QPushButton("Browse...")
+    object_combo = QtWidgets.QComboBox()
+    for obj in objects:
+        object_combo.addItem(f"{obj.Label}  ({obj.Name})")
+    view_combo = QtWidgets.QComboBox()
+    view_combo.addItems(list(VIEWS))
+
+    file_row = QtWidgets.QHBoxLayout()
+    file_row.addWidget(path_edit)
+    file_row.addWidget(browse)
+    form.addRow(use_svg)
+    form.addRow("SVG file path:", file_row)
+    form.addRow(use_object)
+    form.addRow("Select an object:", object_combo)
+    outline_only = QtWidgets.QCheckBox("Extract the outmost contour only")
+    outline_only.setChecked(True)
+    form.addRow(outline_only)
+    form.addRow("Plane view (only for 3D objects):", view_combo)
+
+    use_svg.setChecked(True)
+    for obj in Gui.Selection.getSelection()[:1]:    # preselect what was clicked
+        if obj in objects:
+            object_combo.setCurrentIndex(objects.index(obj))
+            use_object.setChecked(True)
+    use_object.setEnabled(bool(objects))
+
+    def update_enabled():
+        from_svg = use_svg.isChecked()
+        path_edit.setEnabled(from_svg)
+        browse.setEnabled(from_svg)
+        object_combo.setEnabled(not from_svg)
+        index = object_combo.currentIndex()
+        # A sketch is already flat, so it has no view direction to choose
+        view_combo.setEnabled(not from_svg and index >= 0 and not is_sketch(objects[index]))
+
+    def choose_file():
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            dialog, "Select SVG File", "", "SVG Files (*.svg);;All Files (*)")
+        if path:
+            path_edit.setText(path)
+
+    use_svg.toggled.connect(lambda _: update_enabled())
+    object_combo.currentIndexChanged.connect(lambda _: update_enabled())
+    browse.clicked.connect(lambda _=False: choose_file())
+    update_enabled()
+
+    unit = QtWidgets.QComboBox()
+    unit.addItems(list(UNIT_TO_MM))
+    form.addRow("Unit of measure:", unit)
+
+    def spin(label, value, low, high, decimals=3):
+        box = QtWidgets.QDoubleSpinBox()
+        box.setDecimals(decimals)
+        box.setRange(low, high)
+        box.setValue(value)
+        form.addRow(label, box)
+        return box
+
+    scale = spin("Scale factor (1 = none):", 1.0, 0.0, 1000.0)
+
+    def limit_box(label):
+        box = QtWidgets.QLineEdit()
+        box.setPlaceholderText("no limit")
+        form.addRow(label, box)
+        return box
+
+    max_x = limit_box("Maximum X width:")
+    max_y = limit_box("Maximum Y height:")
+
+    def update_limits():    # limits and scale are alternative ways to set the size
+        for box in (max_x, max_y):
+            box.setEnabled(abs(scale.value() - 1.0) < 1e-9)
+
+    scale.valueChanged.connect(lambda _: update_limits())
+
+    def read_limit(box):
+        """None when blank or disabled; raises ValueError if not a positive number."""
+        text = box.text().strip().replace(",", ".")
+        if not box.isEnabled() or not text:
+            return None
+        value = float(text)
+        if not (0.0 < value < float("inf")):
+            raise ValueError(text)
+        return value
+
+    merge = spin("Merge segments shorter than (0 = no merging):", 0.0, 0.0, 100000.0)
+    angle = spin("Maximum merge angle (degrees):", DEFAULT_MAX_BEND_DEG, 0.0, 180.0, 1)
+
+    fit_arcs = QtWidgets.QCheckBox("Fit arcs and circles to curved parts")
+    fit_arcs.setChecked(True)
+    form.addRow(fit_arcs)
+
+    hints = {
+        outline_only: "On: only the external contour will be extracted.\n"
+                      "Off: inner contours and details will be extracted too.\n"
+                      "     No fills or hidden edges would be extracted.",
+        fit_arcs: "On: curved runs become true arcs and circles.\n"
+                  "Off: the outline is made of straight lines only.",
+        use_svg: "Extract the contour from an SVG image file.",
+        use_object: "Extract the contour from a sketch, solid, wire or mesh.",
+        path_edit: "Browse the path to the SVG image file.",
+        object_combo: "Select the object whose external contour your want to extract.",
+        view_combo: "If you choose a 3D object, inform the profile/direction you look at the object.",
+        unit: "Unit of measure used for the X/Y limits, the merge length and the extracted sketch.",
+        scale: "1 = no scaling, 2 = double, 0.5 = half.\n"
+               "Any value other than 1 disables the X/Y limits.\n"
+               "Values greater than 1 scale up; values less than 1 scale down.",
+        max_x: "Width to fit the contour into. Leave blank for no limit.",
+        max_y: "Height to fit the contour into. Leave blank for no limit.",
+        merge: "Segments shorter than this length are merged. 0 turns merging off.",
+        angle: "Used for merging curves and indicates the steepest angle a merged segment may replace.\n"
+               "Lower values keep curves smoother, while larger values 'square' the curves up.",
+    }
+    for widget, text in hints.items():
+        widget.setToolTip(text)
+        label = form.labelForField(widget)    # also show it over the label
+        if label:
+            label.setToolTip(text)
+
+    buttons = QtWidgets.QDialogButtonBox(
+        QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+    form.addRow(buttons)
+
+    def validate():
+        if use_svg.isChecked() and not os.path.isfile(path_edit.text()):
+            message = "Please choose an SVG file."
+        elif scale.value() <= 0.0:
+            message = "The scale factor must be greater than 0."
+        else:
+            try:
+                read_limit(max_x)
+                read_limit(max_y)
+                dialog.accept()
+                return
+            except ValueError:
+                message = "Maximum X and Y must be positive numbers, or left blank."
+        QtWidgets.QMessageBox.warning(dialog, "Invalid input", message)
+
+    buttons.accepted.connect(validate)
+    buttons.rejected.connect(dialog.reject)
+
+    run = getattr(dialog, "exec", None) or dialog.exec_
+    if not run():
+        return None
+
+    from_svg = use_svg.isChecked()
+    return {
+        "svg": path_edit.text() if from_svg else None,
+        "object": None if from_svg else objects[object_combo.currentIndex()],
+        "view": view_combo.currentText(),
+        "unit": unit.currentText(),
+        "merge": merge.value(),
+        "angle": angle.value(),
+        "fit_arcs": fit_arcs.isChecked(),
+        "outline_only": outline_only.isChecked(),
+        "scale": scale.value(),
+        "max_x": read_limit(max_x),
+        "max_y": read_limit(max_y),
+    }
+
+
+# ================= SVG READING =================
+def mat_mul(m1, m2):
+    return [
+        m1[0]*m2[0] + m1[2]*m2[1], m1[1]*m2[0] + m1[3]*m2[1],
+        m1[0]*m2[2] + m1[2]*m2[3], m1[1]*m2[2] + m1[3]*m2[3],
+        m1[0]*m2[4] + m1[2]*m2[5] + m1[4], m1[1]*m2[4] + m1[3]*m2[5] + m1[5],
+    ]
+
+
+def parse_transform(text):
+    m = IDENTITY
+    for func, arg_text in re.findall(r'(\w+)\s*\(([^)]*)\)', text or ""):
+        a = [float(v) for v in re.findall(NUMBER, arg_text)]
+        t = IDENTITY
+        if func == "matrix" and len(a) == 6:
+            t = a
+        elif func == "translate":
+            t = [1, 0, 0, 1, a[0], a[1] if len(a) > 1 else 0.0]
+        elif func == "scale":
+            t = [a[0], 0, 0, a[1] if len(a) > 1 else a[0], 0, 0]
+        elif func == "rotate":
+            c, s = math.cos(math.radians(a[0])), math.sin(math.radians(a[0]))
+            t = [c, s, -s, c, 0, 0]
+            if len(a) == 3:
+                t = mat_mul(mat_mul([1, 0, 0, 1, a[1], a[2]], t), [1, 0, 0, 1, -a[1], -a[2]])
+        elif func == "skewX":
+            t = [1, 0, math.tan(math.radians(a[0])), 1, 0, 0]
+        elif func == "skewY":
+            t = [1, math.tan(math.radians(a[0])), 0, 1, 0, 0]
+        m = mat_mul(m, t)
+    return m
+
+
+def bezier(ctrl):
+    """Sample a Bezier curve of any degree (start point included)."""
+    pts = []
+    for i in range(CURVE_STEPS + 1):
+        t = i / CURVE_STEPS
+        level = ctrl
+        while len(level) > 1:
+            level = [(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                     for a, b in zip(level, level[1:])]
+        pts.append(level[0])
+    return pts
+
+
+def ellipse_points(cx, cy, rx, ry, phi, start, sweep):
+    steps = max(8, int(abs(sweep) / math.tau * CURVE_STEPS * 4))
+    cp, sp = math.cos(phi), math.sin(phi)
+    pts = []
+    for i in range(steps + 1):
+        a = start + sweep * i / steps
+        x, y = rx * math.cos(a), ry * math.sin(a)
+        pts.append((cx + cp * x - sp * y, cy + sp * x + cp * y))
+    return pts
+
+
+def arc_points(p0, rx, ry, rotation, large, sweep_flag, p1):
+    """SVG elliptical arc (endpoint form) converted to points."""
+    rx, ry = abs(rx), abs(ry)
+    if rx == 0 or ry == 0 or p0 == p1:
+        return [p0, p1]
+    phi = math.radians(rotation)
+    cp, sp = math.cos(phi), math.sin(phi)
+    dx, dy = (p0[0] - p1[0]) / 2, (p0[1] - p1[1]) / 2
+    x, y = cp * dx + sp * dy, -sp * dx + cp * dy
+    grow = math.sqrt(max(1.0, (x / rx) ** 2 + (y / ry) ** 2))
+    rx, ry = rx * grow, ry * grow
+    den = (rx * y) ** 2 + (ry * x) ** 2
+    k = math.sqrt(max(0.0, (rx * ry) ** 2 - den) / den)
+    if large == sweep_flag:
+        k = -k
+    cxp, cyp = k * rx * y / ry, -k * ry * x / rx
+    cx = cp * cxp - sp * cyp + (p0[0] + p1[0]) / 2
+    cy = sp * cxp + cp * cyp + (p0[1] + p1[1]) / 2
+    start = math.atan2((y - cyp) / ry, (x - cxp) / rx)
+    end = math.atan2((-y - cyp) / ry, (-x - cxp) / rx)
+    sweep = (end - start) % math.tau
+    if not sweep_flag:
+        sweep -= math.tau
+    pts = ellipse_points(cx, cy, rx, ry, phi, start, sweep)
+    pts[0], pts[-1] = p0, p1
+    return pts
+
+
+def parse_path(d):
+    """Return a list of (is_curve, points) pieces for every path command."""
+    pieces = []
+    pos = start = (0.0, 0.0)
+    last_c = last_q = None
+    i = 0
+    cmd = None
+    sep = re.compile(r'[\s,]*')
+    number = re.compile(NUMBER)
+
+    def skip():
+        nonlocal i
+        i = sep.match(d, i).end()
+
+    def num():
+        nonlocal i
+        skip()
+        match = number.match(d, i)
+        if not match:
+            raise ValueError(f"Malformed SVG path near: {d[i:i + 30]!r}")
+        i = match.end()
+        return float(match.group())
+
+    def flag():
+        # Arc flags may be written without separators, e.g. "011.5"
+        nonlocal i
+        skip()
+        value = d[i] == "1"
+        i += 1
+        return value
+
+    def point(rel):
+        x, y = num(), num()
+        return (pos[0] + x, pos[1] + y) if rel else (x, y)
+
+    while True:
+        skip()
+        if i >= len(d):
+            break
+        if d[i].isalpha():
+            cmd = d[i]
+            i += 1
+        if cmd is None:
+            break
+        rel, c = cmd.islower(), cmd.upper()
+        new_c = new_q = None
+        if c == "M":
+            pos = start = point(rel)
+            cmd = "l" if rel else "L"
+        elif c in "LHV":
+            if c == "L":
+                end = point(rel)
+            elif c == "H":
+                x = num()
+                end = (pos[0] + x if rel else x, pos[1])
+            else:
+                y = num()
+                end = (pos[0], pos[1] + y if rel else y)
+            pieces.append((False, [pos, end]))
+            pos = end
+        elif c in "CS":
+            if c == "C":
+                c1 = point(rel)
+            else:
+                c1 = (2 * pos[0] - last_c[0], 2 * pos[1] - last_c[1]) if last_c else pos
+            new_c = point(rel)
+            end = point(rel)
+            pieces.append((True, bezier([pos, c1, new_c, end])))
+            pos = end
+        elif c in "QT":
+            if c == "Q":
+                new_q = point(rel)
+            else:
+                new_q = (2 * pos[0] - last_q[0], 2 * pos[1] - last_q[1]) if last_q else pos
+            end = point(rel)
+            pieces.append((True, bezier([pos, new_q, end])))
+            pos = end
+        elif c == "A":
+            rx, ry, rotation = num(), num(), num()
+            large, sweep = flag(), flag()
+            end = point(rel)
+            pieces.append((True, arc_points(pos, rx, ry, rotation, large, sweep, end)))
+            pos = end
+        elif c == "Z":
+            pieces.append((False, [pos, start]))
+            pos = start
+            cmd = None
+        else:
+            break
+        last_c, last_q = new_c, new_q
+    return pieces
+
+
+def length_value(elem, name, default=0.0):
+    match = re.match(r'\s*(' + NUMBER + ')', elem.attrib.get(name, ""))
+    return float(match.group(1)) if match else default
+
+
+def element_pieces(elem, tag):
+    if tag == "path":
+        return parse_path(elem.attrib.get("d", ""))
+    if tag in ("polyline", "polygon"):
+        nums = [float(v) for v in re.findall(NUMBER, elem.attrib.get("points", ""))]
+        pts = list(zip(nums[0::2], nums[1::2]))
+        if tag == "polygon" and pts:
+            pts.append(pts[0])
+        return [(False, [a, b]) for a, b in zip(pts, pts[1:])]
+    if tag == "line":
+        return [(False, [(length_value(elem, "x1"), length_value(elem, "y1")),
+                         (length_value(elem, "x2"), length_value(elem, "y2"))])]
+    if tag in ("circle", "ellipse"):
+        cx, cy = length_value(elem, "cx"), length_value(elem, "cy")
+        rx = length_value(elem, "r" if tag == "circle" else "rx")
+        ry = length_value(elem, "r" if tag == "circle" else "ry")
+        if rx > 0 and ry > 0:
+            return [(True, ellipse_points(cx, cy, rx, ry, 0.0, 0.0, math.tau))]
+    if tag == "rect":
+        x, y = length_value(elem, "x"), length_value(elem, "y")
+        w, h = length_value(elem, "width"), length_value(elem, "height")
+        if w <= 0 or h <= 0:
+            return []
+        rx = length_value(elem, "rx", -1.0)
+        ry = length_value(elem, "ry", -1.0)
+        rx, ry = (ry if rx < 0 else rx), (rx if ry < 0 else ry)
+        rx, ry = min(max(rx, 0.0), w / 2), min(max(ry, 0.0), h / 2)
+        if rx == 0 or ry == 0:
+            pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
+            return [(False, [a, b]) for a, b in zip(pts, pts[1:])]
+        return parse_path(
+            f"M{x + rx},{y} H{x + w - rx} A{rx},{ry} 0 0 1 {x + w},{y + ry} "
+            f"V{y + h - ry} A{rx},{ry} 0 0 1 {x + w - rx},{y + h} "
+            f"H{x + rx} A{rx},{ry} 0 0 1 {x},{y + h - ry} "
+            f"V{y + ry} A{rx},{ry} 0 0 1 {x + rx},{y} Z")
+    return []
+
+
+def svg_unit_mm(path):
+    """Size in mm of one drawing unit, from the SVG's width/height and viewBox."""
+    units = {"mm": 1.0, "cm": 10.0, "in": 25.4, "pt": 25.4 / 72, "pc": 25.4 / 6,
+             "q": 0.25, "px": 25.4 / 96, "": 25.4 / 96}
+    root = ET.parse(path).getroot()
+    view = [float(v) for v in re.findall(NUMBER, root.attrib.get("viewBox", ""))]
+    ratios, physical = [], False
+    for name, index in (("width", 2), ("height", 3)):
+        match = re.fullmatch(r'\s*(' + NUMBER + r')\s*([A-Za-z]*)\s*', root.attrib.get(name, ""))
+        if not match or match.group(2).lower() not in units:
+            continue
+        unit = match.group(2).lower()
+        physical = physical or unit not in ("", "px")
+        size = float(match.group(1)) * units[unit]
+        if len(view) == 4 and view[index] > 0:
+            ratios.append(size / view[index])
+        else:
+            ratios.append(units[""])    # no viewBox: drawing units are pixels
+    if not physical:
+        App.Console.PrintWarning(
+            "This SVG has no physical units; its size is read as 96 pixels per inch.\n")
+    return min(ratios) if ratios else units[""]
+
+
+def read_svg(path):
+    root = ET.parse(path).getroot()
+    view = [float(v) for v in re.findall(NUMBER, root.attrib.get("viewBox", ""))]
+    pieces = []
+
+    def walk(elem, matrix):
+        tag = elem.tag.split('}')[-1]
+        style = elem.attrib.get("style", "").replace(" ", "")
+        if tag in SKIPPED_TAGS or elem.attrib.get("display") == "none" or "display:none" in style:
+            return
+        # A rectangle covering the whole canvas is a background, not part of the image
+        if tag == "rect" and len(view) == 4:
+            w = elem.attrib.get("width", "")
+            h = elem.attrib.get("height", "")
+            if ((w == "100%" or length_value(elem, "width") >= view[2]) and
+                    (h == "100%" or length_value(elem, "height") >= view[3])):
+                App.Console.PrintWarning("Ignored a full-canvas background rectangle.\n")
+                return
+        matrix = mat_mul(matrix, parse_transform(elem.attrib.get("transform", "")))
+        for is_curve, pts in element_pieces(elem, tag):
+            moved = [(matrix[0]*x + matrix[2]*y + matrix[4],
+                      matrix[1]*x + matrix[3]*y + matrix[5]) for x, y in pts]
+            # SVG's Y axis points down; FreeCAD's points up
+            pieces.append((is_curve, [(x, -y) for x, y in moved]))
+        for child in elem:
+            walk(child, matrix)
+
+    walk(root, IDENTITY)
+    return pieces
+
+
+# ================= SKETCH READING =================
+def read_sketch(sketch, limits):
+    """Return pieces from the sketch's normal (non-construction) geometry."""
+    shapes = []
+    for index, geo in enumerate(sketch.Geometry):
+        if sketch.getConstruction(index) or not hasattr(geo, "toShape"):
+            continue
+        shape = geo.toShape()
+        if shape.ShapeType == "Edge":
+            shapes.append(shape)
+    if not shapes:
+        return []
+
+    corners = []
+    for s in shapes:
+        b = s.BoundBox
+        corners += [(b.XMin, b.YMin), (b.XMax, b.YMax)]
+    deflection = max(SNAP_MM / 5.0 / fit_factor(corners, limits, 1.0), 1e-6)
+
+    pieces = []
+    for shape in shapes:
+        pts = [(p.x, p.y) for p in shape.discretize(Deflection=deflection)]
+        pieces.append((len(pts) > 2, pts))
+    return pieces
+
+
+# ================= OBJECT READING =================
+def world_adjustment(obj):
+    """Combined placement of the containers (Part, Body) around the object."""
+    placement = App.Placement()
+    parent = obj.getParentGeoFeatureGroup()
+    while parent is not None:
+        placement = parent.Placement.multiply(placement)
+        parent = parent.getParentGeoFeatureGroup()
+    return placement
+
+
+def object_geometry(obj):
+    """
+    Return (mesh_points, triangles, shape, loose_edges) in global coordinates.
+    Meshes are used directly; shapes are tessellated later.
+    """
+    adjust = world_adjustment(obj)
+    if obj.isDerivedFrom("Mesh::Feature"):
+        points, triangles = obj.Mesh.Topology
+        return [adjust.multVec(p) for p in points], triangles, None, []
+
+    shape = Part.getShape(obj).copy()
+    shape.Placement = adjust.multiply(shape.Placement)
+    used = {e.hashCode() for f in shape.Faces for e in f.Edges}
+    loose = [e for e in shape.Edges if e.hashCode() not in used]
+    return [], [], shape, loose
+
+
+def silhouette_segments(points, triangles):
+    """
+    Keep only the projected triangle edges that can be part of the outline:
+    open edges, and edges where the surface folds back on itself.
+    """
+    index, flat, remap = {}, [], []
+    for p in points:    # weld vertices that coincide in 3D
+        key = (round(p[0], 5), round(p[1], 5), round(p[2], 5))
+        if key not in index:
+            index[key] = len(flat)
+            flat.append(p[3])
+        remap.append(index[key])
+
+    sides = {}
+    for triangle in triangles:
+        a, b, c = (remap[i] for i in triangle)
+        for u, v, w in ((a, b, c), (b, c, a), (c, a, b)):
+            if u == v:
+                continue
+            u, v = min(u, v), max(u, v)
+            (ux, uy), (vx, vy), (wx, wy) = flat[u], flat[v], flat[w]
+            length = math.hypot(vx - ux, vy - uy)
+            if length < 1e-9:
+                continue
+            offset = ((vx - ux) * (wy - uy) - (vy - uy) * (wx - ux)) / length
+            found = sides.setdefault((u, v), set())
+            if abs(offset) > 1e-6:
+                found.add(offset > 0)
+    return [(flat[u], flat[v]) for (u, v), found in sides.items() if len(found) < 2]
+
+
+def visible_segments(points, triangles, view, step):
+    """
+    Projected pieces of the sharp, open and silhouette edges that can be seen
+    from the view direction. 'step' is the length of the pieces tested.
+    """
+    i, j = VIEWS[view]
+    k = 3 - i - j
+    toward = -1.0 if view == "Front (XZ)" else 1.0    # larger depth = nearer the eye
+
+    index, pts, remap = {}, [], []
+    for p in points:    # weld vertices that coincide in 3D
+        key = (round(p[0], 5), round(p[1], 5), round(p[2], 5))
+        if key not in index:
+            index[key] = len(pts)
+            pts.append((p[i], p[j], p[k] * toward, (p[0], p[1], p[2])))
+        remap.append(index[key])
+
+    edges, faces = {}, []
+    for triangle in triangles:
+        a, b, c = (remap[n] for n in triangle)
+        if a == b or b == c or a == c:
+            continue
+        pa, pb, pc = pts[a][3], pts[b][3], pts[c][3]
+        ux, uy, uz = (pb[n] - pa[n] for n in range(3))
+        vx, vy, vz = (pc[n] - pa[n] for n in range(3))
+        normal = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+        size = math.sqrt(sum(n * n for n in normal))
+        if size < 1e-12:
+            continue
+        normal = tuple(n / size for n in normal)
+        faces.append((pts[a], pts[b], pts[c]))
+        for u, v, w in ((a, b, c), (b, c, a), (c, a, b)):
+            u, v = min(u, v), max(u, v)
+            entry = edges.setdefault((u, v), [[], set()])
+            entry[0].append(normal)
+            (ux2, uy2), (vx2, vy2), (wx, wy) = pts[u][:2], pts[v][:2], pts[w][:2]
+            length = math.hypot(vx2 - ux2, vy2 - uy2)
+            if length > 1e-9:
+                offset = ((vx2 - ux2) * (wy - uy2) - (vy2 - uy2) * (wx - ux2)) / length
+                if abs(offset) > 1e-6:
+                    entry[1].add(offset > 0)
+
+    # Sort triangles into a grid so each test only looks at nearby ones
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    cell = max(max(xs) - min(xs), max(ys) - min(ys), 1e-9) / 80.0
+    grid = {}
+    for face in faces:
+        fx, fy = [p[0] for p in face], [p[1] for p in face]
+        for gx in range(int(min(fx) // cell), int(max(fx) // cell) + 1):
+            for gy in range(int(min(fy) // cell), int(max(fy) // cell) + 1):
+                grid.setdefault((gx, gy), []).append(face)
+
+    depth_tol = step * 0.25
+
+    def hidden(x, y, depth):
+        for a, b, c in grid.get((int(x // cell), int(y // cell)), ()):
+            area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            if abs(area2) < 1e-10:    # seen edge-on: hides nothing
+                continue
+            s = ((x - a[0]) * (c[1] - a[1]) - (y - a[1]) * (c[0] - a[0])) / area2
+            t = ((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) / area2
+            if s >= -1e-6 and t >= -1e-6 and s + t <= 1 + 1e-6:
+                if a[2] + s * (b[2] - a[2]) + t * (c[2] - a[2]) > depth + depth_tol:
+                    return True
+        return False
+
+    limit = math.cos(math.radians(FEATURE_ANGLE_DEG))
+    result = []
+    for (u, v), (normals, sides) in edges.items():
+        sharp = len(normals) != 2 or sum(a * b for a, b in zip(*normals)) < limit
+        if not (sharp or len(sides) == 1):    # smooth surface, not an outline
+            continue
+        a, b = pts[u], pts[v]
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        if length < 1e-9:
+            continue
+        count = max(1, int(math.ceil(length / step)))
+        start = None
+        for n in range(count + 1):
+            seen = False
+            if n < count:
+                t = (n + 0.5) / count
+                seen = not hidden(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]),
+                                  a[2] + t * (b[2] - a[2]))
+            if seen and start is None:
+                start = n / count
+            elif not seen and start is not None:
+                result.append(tuple((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+                                    for t in (start, n / count)))
+                start = None
+    return result
+
+
+def read_object(obj, view, limits, outline_only):
+    """Project the object onto the chosen plane and return outline candidates."""
+    i, j = VIEWS[view]
+    points, triangles, shape, loose = object_geometry(obj)
+
+    if shape is None:
+        extent = [(p[i], p[j]) for p in points]
+    else:
+        b = shape.BoundBox
+        low, high = (b.XMin, b.YMin, b.ZMin), (b.XMax, b.YMax, b.ZMax)
+        extent = [(low[i], low[j]), (high[i], high[j])]
+    fit = fit_factor(extent, limits, 1.0)
+    tolerance = max(SNAP_MM / 2.0 / fit, 1e-5)    # tessellation accuracy
+
+    if shape is not None:
+        # Mesh the whole shape first, so neighbouring faces share their edge points
+        shape.tessellate(tolerance)
+        for face in shape.Faces:
+            verts, faces = face.tessellate(tolerance)
+            start = len(points)
+            points.extend(verts)
+            triangles.extend(tuple(start + k for k in f) for f in faces)
+
+    # Each entry: (x, y, z, projected_point)
+    tagged = [(p[0], p[1], p[2], (p[i], p[j])) for p in points]
+    if outline_only:
+        found = silhouette_segments(tagged, triangles)
+    else:
+        found = visible_segments(tagged, triangles, view, VISIBLE_STEP_MM / fit) if triangles else []
+    pieces = [(False, [a, b]) for a, b in found]
+
+    for edge in loose:    # wires, circles and other geometry without faces
+        if edge.Length <= 0:
+            continue
+        pts = [(p[i], p[j]) for p in edge.discretize(Deflection=tolerance)]
+        pieces.extend((False, [a, b]) for a, b in zip(pts, pts[1:]))
+    return pieces
+
+
+def simplify_loop(loop, tolerance):
+    """
+    Remove points that lie within 'tolerance' of a straight line through their
+    neighbors (Douglas-Peucker). Straight edges become single segments.
+    """
+    n = len(loop)
+    far = max(range(n), key=lambda k: distance(loop[0], loop[k]))
+    pts = loop + [loop[0]]
+    keep = {0, far}
+    stack = [(0, far), (far, n)]
+    while stack:
+        first, last = stack.pop()
+        a, b = pts[first], pts[last]
+        length = distance(a, b)
+        worst, index = 0.0, None
+        for k in range(first + 1, last):
+            if length > 0:
+                off = abs((b[0] - a[0]) * (pts[k][1] - a[1]) -
+                          (b[1] - a[1]) * (pts[k][0] - a[0])) / length
+            else:
+                off = distance(a, pts[k])
+            if off > worst:
+                worst, index = off, k
+        if worst > tolerance:
+            keep.add(index)
+            stack += [(first, index), (index, last)]
+    result = [pts[k] for k in sorted(keep) if k < n]
+    # The two starting points may themselves sit in the middle of a straight edge
+    k = 0
+    while k < len(result) and len(result) > 3:
+        if turn_angle(result[k - 1], result[k], result[(k + 1) % len(result)]) < 0.05:
+            result.pop(k)
+        else:
+            k += 1
+    return result if len(result) >= 3 else loop
+
+
+# ================= GEOMETRY =================
+def distance(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def fit_factor(points, limits, default):
+    """
+    Factor that makes 'points' fit 'limits' = (max width, max height) in mm.
+    Either limit may be None; 'default' is returned when both are.
+    """
+    ratios = []
+    for axis, limit in enumerate(limits):
+        size = max(p[axis] for p in points) - min(p[axis] for p in points)
+        if limit is not None and size > 1e-9:
+            ratios.append(limit / size)
+    return min(ratios) if ratios else default
+
+
+def center_and_resize(points, factor):
+    """Return a function that centers 'points' on the origin and resizes by 'factor'."""
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+    return lambda p: ((p[0] - cx) * factor, (p[1] - cy) * factor)
+
+
+def thin_points(pts, spacing):
+    """Drop points closer than 'spacing' to the last kept one. Endpoints are kept."""
+    kept = [pts[0]]
+    for pt in pts[1:-1]:
+        if distance(pt, kept[-1]) >= spacing:
+            kept.append(pt)
+    kept.append(pts[-1])
+    return kept
+
+
+def build_graph(segments):
+    """
+    Split segments wherever they cross or touch, and snap nearby points.
+    Returns (node_positions, adjacency_sets).
+    """
+    splits = [[(0.0, a), (1.0, b)] for a, b in segments]
+
+    def split_at_touch(point, k):
+        a, b = segments[k]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        size = dx * dx + dy * dy
+        t = ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / size
+        if 0.0 < t < 1.0 and distance(point, (a[0] + t * dx, a[1] + t * dy)) <= SNAP_MM:
+            splits[k].append((t, point))
+
+    order = sorted(range(len(segments)), key=lambda k: min(segments[k][0][0], segments[k][1][0]))
+    for n, i in enumerate(order):
+        a, b = segments[i]
+        right = max(a[0], b[0]) + SNAP_MM
+        low, high = min(a[1], b[1]) - SNAP_MM, max(a[1], b[1]) + SNAP_MM
+        for j in order[n + 1:]:
+            c, d = segments[j]
+            if min(c[0], d[0]) > right:
+                break
+            if min(c[1], d[1]) > high or max(c[1], d[1]) < low:
+                continue
+            split_at_touch(a, j)
+            split_at_touch(b, j)
+            split_at_touch(c, i)
+            split_at_touch(d, i)
+            rx, ry, sx, sy = b[0] - a[0], b[1] - a[1], d[0] - c[0], d[1] - c[1]
+            cross = rx * sy - ry * sx
+            if abs(cross) > 1e-12:
+                t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / cross
+                u = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / cross
+                if 0.0 < t < 1.0 and 0.0 < u < 1.0:
+                    p = (a[0] + t * rx, a[1] + t * ry)
+                    splits[i].append((t, p))
+                    splits[j].append((u, p))
+
+    nodes, adjacency, grid = [], [], {}
+
+    def node_for(p):
+        gx, gy = int(math.floor(p[0] / SNAP_MM)), int(math.floor(p[1] / SNAP_MM))
+        for x in (gx - 1, gx, gx + 1):
+            for y in (gy - 1, gy, gy + 1):
+                for k in grid.get((x, y), ()):
+                    if distance(nodes[k], p) <= SNAP_MM:
+                        return k
+        nodes.append(p)
+        adjacency.append(set())
+        grid.setdefault((gx, gy), []).append(len(nodes) - 1)
+        return len(nodes) - 1
+
+    for parts in splits:
+        parts.sort(key=lambda item: item[0])
+        ids = [node_for(p) for _, p in parts]
+        for u, v in zip(ids, ids[1:]):
+            if u != v:
+                adjacency[u].add(v)
+                adjacency[v].add(u)
+    return nodes, adjacency
+
+
+def remove_bridges(adjacency):
+    """Delete edges that are not part of any loop (loose ends and connectors)."""
+    order, low, bridges, clock = {}, {}, [], 0
+    for root in range(len(adjacency)):
+        if root in order:
+            continue
+        order[root] = low[root] = clock
+        clock += 1
+        stack = [(root, -1, iter(adjacency[root]))]
+        while stack:
+            node, parent, neighbors = stack[-1]
+            for nxt in neighbors:
+                if nxt == parent:
+                    continue
+                if nxt in order:
+                    low[node] = min(low[node], order[nxt])
+                else:
+                    order[nxt] = low[nxt] = clock
+                    clock += 1
+                    stack.append((nxt, node, iter(adjacency[nxt])))
+                    break
+            else:
+                stack.pop()
+                if parent >= 0:
+                    low[parent] = min(low[parent], low[node])
+                    if low[node] > order[parent]:
+                        bridges.append((parent, node))
+    for u, v in bridges:
+        adjacency[u].discard(v)
+        adjacency[v].discard(u)
+
+
+def trace_outer(start, nodes, adjacency):
+    """Walk the outside of a connected group, starting at its leftmost node."""
+    def angle(a, b):
+        return math.atan2(nodes[b][1] - nodes[a][1], nodes[b][0] - nodes[a][0])
+
+    def next_node(node, back):
+        # First edge counter-clockwise from the direction we came from
+        return min(adjacency[node], key=lambda n: (angle(node, n) - back) % math.tau or math.tau)
+
+    first = next_node(start, math.pi)
+    loop = [start]
+    previous, node = start, first
+    for _ in range(4 * len(nodes) + 4):
+        following = next_node(node, angle(node, previous))
+        if node == start and following == first:
+            return [nodes[k] for k in loop]
+        loop.append(node)
+        previous, node = node, following
+    raise RuntimeError("Could not trace the contour; try changing SNAP_MM.")
+
+
+def area(loop):
+    return 0.5 * sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(loop, loop[1:] + loop[:1]))
+
+
+def inside(point, loop):
+    x, y = point
+    result = False
+    for a, b in zip(loop, loop[1:] + loop[:1]):
+        if (a[1] > y) != (b[1] > y) and x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]):
+            result = not result
+    return result
+
+
+def outer_contours(segments):
+    """Return the outermost closed loops formed by the segments."""
+    nodes, adjacency = build_graph(segments)
+    remove_bridges(adjacency)
+
+    loops, seen = [], set()
+    # Visiting left to right guarantees each group starts on its outside
+    for start in sorted(range(len(nodes)), key=lambda k: nodes[k]):
+        if start in seen or not adjacency[start]:
+            continue
+        stack = [start]
+        seen.add(start)
+        while stack:
+            for n in adjacency[stack.pop()]:
+                if n not in seen:
+                    seen.add(n)
+                    stack.append(n)
+        loops.append(trace_outer(start, nodes, adjacency))
+
+    outer = []
+    for loop in sorted(loops, key=lambda item: -abs(area(item))):
+        if abs(area(loop)) > SNAP_MM ** 2 and not any(inside(loop[0], o) for o in outer):
+            outer.append(loop)
+    return outer
+
+
+def all_paths(segments):
+    """
+    Every line of the drawing as polylines: [points, closed]. Polylines are cut
+    where three or more lines meet. Closed ones don't repeat the first point.
+    """
+    nodes, adjacency = build_graph(segments)
+    used, paths = set(), []
+
+    def walk(a, b):
+        chain = [a, b]
+        used.add(frozenset((a, b)))
+        while len(adjacency[chain[-1]]) == 2:
+            following = [n for n in adjacency[chain[-1]]
+                         if frozenset((chain[-1], n)) not in used]
+            if not following:
+                break
+            used.add(frozenset((chain[-1], following[0])))
+            chain.append(following[0])
+        return chain
+
+    # First the chains that start at a loose end or a junction, then pure loops
+    for junctions in (True, False):
+        for a in range(len(nodes)):
+            if junctions and len(adjacency[a]) == 2:
+                continue
+            for b in sorted(adjacency[a]):
+                if frozenset((a, b)) in used:
+                    continue
+                chain = walk(a, b)
+                closed = not junctions and chain[0] == chain[-1]
+                if closed:
+                    chain = chain[:-1]
+                paths.append([[nodes[n] for n in chain], closed])
+    return paths
+
+
+def simplify_path(pts, tolerance):
+    """Douglas-Peucker for an open polyline; both ends are kept."""
+    keep = {0, len(pts) - 1}
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        first, last = stack.pop()
+        a, b = pts[first], pts[last]
+        length = distance(a, b)
+        worst, index = 0.0, None
+        for k in range(first + 1, last):
+            if length > 0:
+                off = abs((b[0] - a[0]) * (pts[k][1] - a[1]) -
+                          (b[1] - a[1]) * (pts[k][0] - a[0])) / length
+            else:
+                off = distance(a, pts[k])
+            if off > worst:
+                worst, index = off, k
+        if worst > tolerance:
+            keep.add(index)
+            stack += [(first, index), (index, last)]
+    return [pts[k] for k in sorted(keep)]
+
+
+# ================= MERGE =================
+def turn_angle(a, b, c):
+    h1 = math.atan2(b[1] - a[1], b[0] - a[0])
+    h2 = math.atan2(c[1] - b[1], c[0] - b[0])
+    return abs(math.degrees(math.remainder(h2 - h1, math.tau)))
+
+
+def new_state(pts, closed):
+    """[points, original turn angle per point, angle absorbed per segment, closed]"""
+    n = len(pts)
+    turns = [turn_angle(pts[i - 1], pts[i], pts[(i + 1) % n])
+             if closed or 0 < i < n - 1 else 0.0 for i in range(n)]
+    return [list(pts), turns, [0.0] * (n if closed else n - 1), closed]
+
+
+def merge_short_segments(state, threshold, max_bend):
+    """
+    Merge segments shorter than 'threshold' into a neighbor (shorter one first),
+    unless that would replace more than 'max_bend' degrees of the outline.
+    Ends of open paths never move. The state carries over between calls, so the
+    angle limit applies in total.
+    """
+    verts, turns, absorbed, closed = state
+    limit = math.inf if max_bend >= 180.0 else max_bend
+    # A path that returns to its own start needs 3 segments to stay a shape
+    least = 3 if closed or distance(verts[0], verts[-1]) <= SNAP_MM else 1
+    while threshold > 0.0 and len(absorbed) > least:
+        n, count = len(verts), len(absorbed)
+        lengths = [distance(verts[i], verts[(i + 1) % n]) for i in range(count)]
+        for i in sorted((k for k in range(count) if lengths[k] < threshold), key=lengths.__getitem__):
+            options = []
+            if closed or i > 0:
+                options.append((lengths[i - 1], (i - 1) % count, i))
+            if closed or i < count - 1:
+                options.append((lengths[(i + 1) % count], i, (i + 1) % n))
+            for _, first, vertex in sorted(options):
+                second = (first + 1) % count
+                bend = absorbed[first] + turns[vertex] + absorbed[second]
+                if bend <= limit:
+                    absorbed[first] = bend
+                    for items, index in ((absorbed, second), (verts, vertex), (turns, vertex)):
+                        items.pop(index)
+                    break
+            else:
+                continue
+            break
+        else:
+            break
+
+
+# ================= CENTERING =================
+def on_outline(point, loops, tol=0.01):
+    for loop in loops:
+        for a, b in zip(loop, loop[1:] + loop[:1]):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            size = dx * dx + dy * dy
+            t = 0.0
+            if size > 0:
+                t = max(0.0, min(1.0, ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / size))
+            if distance(point, (a[0] + t * dx, a[1] + t * dy)) <= tol:
+                return True
+    return False
+
+
+def extreme_point(loops, axis, pick, tol=0.01):
+    """
+    Farthest point along an axis (0 = X, 1 = Y; pick = min or max). On a flat
+    edge this is the middle of the edge. If several separate tips tie, the one
+    nearest the middle of the image is used.
+    """
+    points = [p for loop in loops for p in loop]
+    best = pick(p[axis] for p in points)
+    tied = [p for p in points if abs(p[axis] - best) <= tol]
+    other = 1 - axis
+    low, high = min(p[other] for p in tied), max(p[other] for p in tied)
+    middle = [best, best]
+    middle[other] = (low + high) / 2.0
+    if on_outline(tuple(middle), loops, tol):
+        return tuple(middle)
+    center = (min(p[other] for p in points) + max(p[other] for p in points)) / 2.0
+    return min(tied, key=lambda p: abs(p[other] - center))
+
+
+def crossing(first, second):
+    """Intersection of two segments, or None. Merely touching an end doesn't count."""
+    (a, b), (c, d) = first, second
+    rx, ry, sx, sy = b[0] - a[0], b[1] - a[1], d[0] - c[0], d[1] - c[1]
+    cross = rx * sy - ry * sx
+    if abs(cross) < 1e-9:
+        return None
+    t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / cross
+    u = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / cross
+    if 1e-6 < t < 1 - 1e-6 and 1e-6 < u < 1 - 1e-6:
+        return (a[0] + t * rx, a[1] + t * ry)
+    return None
+
+
+def perpendicular_line(base, loops):
+    """
+    Line at 90 degrees through the middle of 'base', reaching the farthest
+    outline point on each side. Returns (line, middle_of_base).
+    """
+    a, b = base
+    mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+    length = distance(a, b)
+    ux, uy = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+
+    def local(p):  # (position along base, offset from base), relative to mid
+        dx, dy = p[0] - mid[0], p[1] - mid[1]
+        return dx * ux + dy * uy, dy * ux - dx * uy
+
+    hits = []
+    for loop in loops:
+        pts = [local(p) for p in loop]
+        for (s1, o1), (s2, o2) in zip(pts, pts[1:] + pts[:1]):
+            if abs(s2 - s1) < 1e-9:
+                if abs(s1) < 1e-9:
+                    hits += [o1, o2]
+            elif min(s1, s2) <= 1e-9 and max(s1, s2) >= -1e-9:
+                hits.append(o1 + (o2 - o1) * (-s1 / (s2 - s1)))
+    if not hits:  # the middle falls in a gap between separate shapes
+        hits = [local(p)[1] for loop in loops for p in loop]
+
+    # Include 0 so the new line always reaches the base line
+    low, high = min(hits + [0.0]), max(hits + [0.0])
+    ends = tuple((mid[0] - uy * o, mid[1] + ux * o) for o in (low, high))
+    return ends, mid
+
+
+def center_on_axes(loops):
+    """
+    Move the outline so the intersection of its two axis lines is at (0, 0).
+    Returns (loops, axis_lines, offset_applied).
+    """
+    vertical = (extreme_point(loops, 1, min), extreme_point(loops, 1, max))
+    horizontal = (extreme_point(loops, 0, min), extreme_point(loops, 0, max))
+    center = crossing(vertical, horizontal)
+    lines = [vertical, horizontal]
+    if center is None:
+        longest = max(lines, key=lambda item: distance(*item))
+        other, center = perpendicular_line(longest, loops)
+        lines = [longest, other]
+
+    def shift(p):
+        return (p[0] - center[0], p[1] - center[1])
+
+    return ([[shift(p) for p in loop] for loop in loops],
+            [(shift(a), shift(b)) for a, b in lines],
+            (-center[0], -center[1]))
+
+
+# ================= ARC FITTING =================
+def circle_through(a, b, c):
+    """(center, radius) of the circle through three points, or None if in line."""
+    bx, by, cx, cy = b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]
+    d = 2.0 * (bx * cy - by * cx)
+    if abs(d) < 1e-12:
+        return None
+    ux = (cy * (bx * bx + by * by) - by * (cx * cx + cy * cy)) / d
+    uy = (bx * (cx * cx + cy * cy) - cx * (bx * bx + by * by)) / d
+    return (a[0] + ux, a[1] + uy), math.hypot(ux, uy)
+
+
+def sweep_on_circle(pts, circle):
+    """
+    Total angle (degrees, signed) the points travel around the circle, or None
+    if they don't all follow it in one direction with small enough steps.
+    """
+    (cx, cy), radius = circle
+    if any(abs(distance(p, (cx, cy)) - radius) > ARC_TOL_MM for p in pts):
+        return None
+    total = 0.0
+    for a, b in zip(pts, pts[1:]):
+        ax, ay, bx, by = a[0] - cx, a[1] - cy, b[0] - cx, b[1] - cy
+        step = math.degrees(math.atan2(ax * by - ay * bx, ax * bx + ay * by))
+        if step == 0.0 or abs(step) > ARC_MAX_STEP_DEG or step * total < 0:
+            return None
+        total += step
+    return total
+
+
+def fit_run(pts):
+    """
+    Return ('arc', start, middle, end) if one arc can replace 'pts', False if the
+    points still follow a circle but turn too little to tell, or None if they don't.
+    """
+    a, m, b = pts[0], pts[len(pts) // 2], pts[-1]
+    circle = circle_through(a, m, b)
+    if circle is None:
+        return None
+    sweep = sweep_on_circle(pts, circle)
+    if sweep is None or abs(sweep) >= 355.0:
+        return None
+    if abs(sweep) < 5.0:    # nearly straight so far
+        return False
+    return ("arc", a, m, b)
+
+
+def fit_primitives(path, closed):
+    """Turn a path into lines, arcs or one full circle."""
+    if closed:
+        n = len(path)
+        ring = path + [path[0]]
+        if n >= 8:
+            circle = circle_through(path[0], path[n // 3], path[2 * n // 3])
+            if circle is not None:
+                sweep = sweep_on_circle(ring, circle)
+                if sweep is not None and abs(abs(sweep) - 360.0) < 1.0:
+                    return [("circle",) + circle]
+        # Start on the longest segment (a straight edge, if there is one), so
+        # that no curve is cut in two
+        first = max(range(n), key=lambda k: distance(ring[k], ring[k + 1]))
+        pts = path[first:] + path[:first] + [path[first]]
+    else:
+        pts = path
+
+    n = len(pts) - 1
+    result, i = [], 0
+    while i < n:
+        best, best_end = None, i + 1
+        for j in range(i + ARC_MIN_SEGMENTS, n + 1):
+            found = fit_run(pts[i:j + 1])
+            if found:
+                best, best_end = found, j
+            elif found is None and j - best_end > 3:    # a few misses are tolerated
+                break
+        result.append(best or ("line", pts[i], pts[i + 1]))
+        i = best_end
+    return result
+
+
+def to_geometry(item):
+    def vector(p):
+        return App.Vector(p[0], p[1], 0)
+
+    if item[0] == "circle":
+        return Part.Circle(vector(item[1]), App.Vector(0, 0, 1), item[2])
+    if item[0] == "arc":
+        return Part.Arc(vector(item[1]), vector(item[2]), vector(item[3]))
+    return line(item[1], item[2])
+
+
+def end_numbers(sketch, items, ids):
+    """(start point number, end point number) of every piece in the sketch."""
+    ends = []
+    for item, geo_id in zip(items, ids):
+        start = item[1]
+        # FreeCAD stores arcs counter-clockwise, which can swap their two ends
+        p1, p2 = sketch.getPoint(geo_id, 1), sketch.getPoint(geo_id, 2)
+        swapped = (math.hypot(p2.x - start[0], p2.y - start[1]) <
+                   math.hypot(p1.x - start[0], p1.y - start[1]))
+        ends.append((2, 1) if swapped else (1, 2))
+    return ends
+
+
+def join_paths(sketch, outlines, ids):
+    """
+    Coincident constraints along every path, around closed ones, and between
+    the ends of paths that meet at a junction.
+    """
+    joints, loose, first = [], [], 0
+    for items, closed in outlines:
+        own = ids[first:first + len(items)]
+        first += len(items)
+        if items[0][0] == "circle":    # a full circle has no ends to join
+            continue
+        ends = end_numbers(sketch, items, own)
+        count = len(own)
+        for k in range(count if closed else count - 1):
+            joints.append(Sketcher.Constraint("Coincident", own[k], ends[k][1],
+                                              own[(k + 1) % count], ends[(k + 1) % count][0]))
+        if not closed:
+            loose += [(own[0], ends[0][0]), (own[-1], ends[-1][1])]
+
+    anchors = []
+    for geo_id, number in loose:
+        point = sketch.getPoint(geo_id, number)
+        for other_id, other_number, other in anchors:
+            if math.hypot(point.x - other.x, point.y - other.y) < 1e-6:
+                joints.append(Sketcher.Constraint("Coincident", other_id, other_number,
+                                                  geo_id, number))
+                break
+        else:
+            anchors.append((geo_id, number, point))
+    return joints
+
+
+# ================= MAIN =================
+def process(pieces, merge_mm, max_bend, scale, thin_outline=False, source_mm=1.0,
+            limits=(None, None), outline_only=True):
+    """
+    pieces: (is_curve, points) in source coordinates; source_mm is mm per source unit.
+    Returns a list of [points, closed] paths in mm.
+    """
+    all_pts = [p for _, pts in pieces for p in pts]
+    if not all_pts:
+        raise RuntimeError("No usable geometry found in the source.")
+
+    place = center_and_resize(all_pts, fit_factor(all_pts, limits, source_mm))
+    # Finer resolution when scaling up, so curves stay smooth afterwards
+    spacing = FLATNESS_MM / max(scale, 1.0)
+
+    segments = []
+    for is_curve, pts in pieces:
+        pts = [place(p) for p in pts]
+        if is_curve:
+            pts = thin_points(pts, spacing)
+        segments.extend((a, b) for a, b in zip(pts, pts[1:]) if distance(a, b) > 1e-9)
+
+    if outline_only:
+        paths = [[loop, True] for loop in outer_contours(segments)]
+        if not paths:
+            raise RuntimeError(
+                "No closed outline found. Close the gaps in the source, or raise SNAP_MM.")
+    else:
+        paths = all_paths(segments)
+        # Drop tiny whiskers left where contours nearly touch
+        ends = [p for pts, closed in paths if not closed for p in (pts[0], pts[-1])]
+        paths = [[pts, closed] for pts, closed in paths
+                 if closed or sum(distance(a, b) for a, b in zip(pts, pts[1:])) > 4 * SNAP_MM
+                 or (ends.count(pts[0]) > 1 and ends.count(pts[-1]) > 1)]
+        if not paths:
+            raise RuntimeError("No contours found in the source.")
+
+    def resize(factor_points):
+        points = [p for pts, _ in paths for p in pts]
+        move = center_and_resize(points, fit_factor(points, limits, factor_points))
+        for path in paths:
+            path[0] = [move(p) for p in path[0]]
+
+    # Size and center on the result itself, in case dropped lines made the source larger
+    resize(1.0)
+    if thin_outline:
+        tolerance = OUTLINE_TOL_MM / max(scale, 1.0)
+        for path in paths:
+            path[0] = (simplify_loop if path[1] else simplify_path)(path[0], tolerance)
+    states = [new_state(pts, closed) for pts, closed in paths]
+
+    for state in states:
+        merge_short_segments(state, merge_mm, max_bend)
+    for state in states:
+        state[0] = [(x * scale, y * scale) for x, y in state[0]]
+        merge_short_segments(state, merge_mm, max_bend)
+    paths = [[state[0], state[3]] for state in states]
+    if limits != (None, None):    # merging may have shifted an extreme point slightly
+        resize(1.0)
+    return paths
+
+
+def line(a, b):
+    return Part.LineSegment(App.Vector(a[0], a[1], 0), App.Vector(b[0], b[1], 0))
+
+
+def main():
+    params = prompt_parameters()
+    if params is None:
+        return
+
+    factor = UNIT_TO_MM[params["unit"]]
+    scale = params["scale"]
+    source = params["object"]
+    flat = source is not None and is_sketch(source)
+    outline_only = params.get("outline_only", True)
+    solid = source is not None and not flat
+    source_mm = 1.0    # FreeCAD geometry is already in mm
+    max_x, max_y = params.get("max_x"), params.get("max_y")
+    limits = tuple(None if v is None else v * factor for v in (max_x, max_y))
+
+    if source is None:
+        source_name = os.path.splitext(os.path.basename(params["svg"]))[0]
+        pieces = read_svg(params["svg"])
+        source_mm = svg_unit_mm(params["svg"])
+    else:
+        source_name = source.Label
+        pieces = (read_sketch(source, limits) if flat
+                  else read_object(source, params["view"], limits, outline_only))
+
+    paths = process(pieces, params["merge"] * factor, params["angle"], scale,
+                    thin_outline=solid, source_mm=source_mm, limits=limits,
+                    outline_only=outline_only)
+    # Centering works on loops: an open path is walked there and back
+    loops = [pts if closed else pts + pts[-2:0:-1] for pts, closed in paths]
+    _, axis_lines, offset = center_on_axes(loops)
+    paths = [[[(x + offset[0], y + offset[1]) for x, y in pts], closed] for pts, closed in paths]
+
+    safe_name = re.sub(r'[^A-Za-z0-9_]', '_', source_name) or "Image"
+    doc = App.ActiveDocument or App.newDocument(f"{safe_name}_Doc")
+    sketch = doc.addObject("Sketcher::SketchObject", f"{safe_name}_Shapes")
+    if flat:    # same plane as the source
+        sketch.Placement = world_adjustment(source).multiply(source.Placement)
+    elif solid and params["view"] == "Front (XZ)":
+        sketch.Placement = App.Placement(App.Vector(), App.Rotation(App.Vector(1, 0, 0), 90))
+    elif solid and params["view"] == "Right (YZ)":
+        sketch.Placement = App.Placement(App.Vector(), App.Rotation(App.Vector(1, 1, 1), 120))
+
+    outlines = []
+    for pts, closed in paths:
+        if params.get("fit_arcs", True):
+            outlines.append((fit_primitives(pts, closed), closed))
+        else:
+            ends = pts[1:] + pts[:1] if closed else pts[1:]
+            outlines.append(([("line", a, b) for a, b in zip(pts, ends)], closed))
+    geometry = [to_geometry(item) for items, _ in outlines for item in items]
+    contour_ids = list(sketch.addGeometry(geometry, False))
+
+    if ADD_BOUNDING_BOX and None not in limits:
+        hx, hy = limits[0] / 2.0, limits[1] / 2.0
+        ox, oy = offset    # the box moves with the image
+        corners = [(ox - hx, oy - hy), (ox + hx, oy - hy), (ox + hx, oy + hy), (ox - hx, oy + hy)]
+        sketch.addGeometry([line(corners[i], corners[(i + 1) % 4]) for i in range(4)], True)
+    axis_ids = sketch.addGeometry([line(a, b) for a, b in axis_lines], True)
+
+    # Handle point where the two lines cross (the origin), held on both lines.
+    # Select the whole sketch and drag it to move everything together.
+    point_id = sketch.addGeometry(Part.Point(App.Vector(0, 0, 0)), True)
+    sketch.addConstraint([Sketcher.Constraint("PointOnObject", point_id, 1, line_id)
+                          for line_id in axis_ids])
+
+    # Last step, on the final outline: join the pieces that meet
+    sketch.addConstraint(join_paths(sketch, outlines, contour_ids))
+
+    doc.recompute()
+    xs = [p[0] for pts, _ in paths for p in pts]
+    ys = [p[1] for pts, _ in paths for p in pts]
+    App.Console.PrintMessage(
+        f"Result size: {(max(xs) - min(xs)) / factor:.3f} x "
+        f"{(max(ys) - min(ys)) / factor:.3f} {params['unit']}.\n")
+    App.Console.PrintMessage(
+        f"Created '{sketch.Name}' from '{source_name}': {len(paths)} path(s), "
+        f"{sum(i[0] == 'line' for o, _ in outlines for i in o)} lines, "
+        f"{sum(i[0] == 'arc' for o, _ in outlines for i in o)} arcs, "
+        f"{sum(i[0] == 'circle' for o, _ in outlines for i in o)} circles, scale {scale}.\n")
+
+
+try:
+    main()
+except Exception as error:
+    App.Console.PrintError(f"Extract Shapes: {error}\n")
+    QtWidgets.QMessageBox.critical(Gui.getMainWindow(), "Extract Shapes", str(error))
