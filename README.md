@@ -1,2 +1,2 @@
 # FreeCAD
-Here you can find FreeCAD files for Cognitiva's projects
+Here you find a list of FreeCAD files for some of Cognitiva's projects.
