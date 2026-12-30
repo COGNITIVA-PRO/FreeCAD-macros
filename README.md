@@ -1,2 +1,2 @@
-# FreeCAD
-Here you find a list of FreeCAD files for some of Cognitiva's projects.
+# FreeCAD Macros
+Here you find some useful FreeCAD macros Cognitiva uses on its projects.
