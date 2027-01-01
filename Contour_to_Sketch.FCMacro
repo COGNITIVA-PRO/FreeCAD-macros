@@ -1,10 +1,12 @@
 """
-Extract shapes from an SVG file, a sketch or any other object
+Contour to Sketch: extract contour from an SVG file, a sketch or any other object
 (solid, surface, wire or mesh) into a new sketch.
 
-Order of operations: read source -> find outer contour -> size (original, or fitted to the X/Y limits) -> merge/angle -> scale -> merge/angle again -> center -> fit arcs (optional) -> constrain.
+Order of operations: read source -> close gaps (measured at final size) -> find contours ->
+scale, or fit/stretch to the X/Y limits -> merge/angle (once) -> fit arcs (optional) ->
+re-center (optional) -> constrain (V/H optional).
 
-Last modified: Dec, 30, 2026
+Last modified: Jan, 01, 2027
 """
 import math
 import os
@@ -32,6 +34,8 @@ ARC_MAX_STEP_DEG = 20.0         # Coarser corners than this stay as straight lin
 ARC_MIN_SEGMENTS = 4            # Fewest line segments that can become one arc
 FEATURE_ANGLE_DEG = 25.0        # 3D surfaces meeting more sharply than this make an edge
 VISIBLE_STEP_MM = 0.2           # Resolution of the hidden-line test on 3D objects
+DEFAULT_CLOSE_GAP = {"mm": 1.0, "cm": 0.1, "in": 0.05}    # 0 = don't close gaps
+ALIGN_TOL_MM = 0.02             # Points this close to level/plumb get H/V constraints
 # -----------------------------------------------
 
 UNIT_TO_MM = {"mm": 1.0, "cm": 10.0, "in": 25.4}
@@ -75,37 +79,61 @@ def find_objects():
     return sorted(found, key=lambda o: not getattr(o, "Visibility", True))
 
 
+def default_unit():
+    """mm, cm or in, following FreeCAD's current unit system."""
+    try:
+        name = App.Units.Quantity(10, App.Units.Length).getUserPreferred()[2]
+    except Exception:
+        return "mm"
+    return {"cm": "cm", "in": "in", '"': "in", "ft": "in"}.get(name, "mm")
+
+
 def prompt_parameters():
     """Show one dialog with every setting. Returns a dict, or None if cancelled."""
     objects = find_objects()
     dialog = QtWidgets.QDialog(Gui.getMainWindow())
-    dialog.setWindowTitle("Extract Shapes")
+    dialog.setWindowTitle("Contour to Sketch")
     dialog.setMinimumWidth(460)
     form = QtWidgets.QFormLayout(dialog)
 
-    use_svg = QtWidgets.QRadioButton("Extract from an SVG file")
-    use_object = QtWidgets.QRadioButton("Extract from an object in this project")
+    use_object = QtWidgets.QRadioButton("a FreeCAD object")
+    use_svg = QtWidgets.QRadioButton("an SVG file")
     path_edit = QtWidgets.QLineEdit()
     browse = QtWidgets.QPushButton("Browse...")
     object_combo = QtWidgets.QComboBox()
     for obj in objects:
         object_combo.addItem(f"{obj.Label}  ({obj.Name})")
+
+    radio_row = QtWidgets.QHBoxLayout()
+    radio_row.addWidget(use_object)
+    radio_row.addWidget(use_svg)
+    radio_row.addStretch()
+    form.addRow("Extract contour from:", radio_row)
+
+    # One line that stays blank until a source type is chosen
+    source_stack = QtWidgets.QStackedWidget()
+
+    def source_page(label, *widgets):
+        page = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(page)
+        row.setContentsMargins(0, 0, 0, 0)
+        if label:
+            row.addWidget(QtWidgets.QLabel(label))
+        for widget, stretch in widgets:
+            row.addWidget(widget, stretch)
+        source_stack.addWidget(page)
+
+    source_page(None)
+    source_page("Select an object:", (object_combo, 1))
+    source_page("SVG file path:", (path_edit, 1), (browse, 0))
+    form.addRow(source_stack)
+
     view_combo = QtWidgets.QComboBox()
     view_combo.addItems(list(VIEWS))
-
-    file_row = QtWidgets.QHBoxLayout()
-    file_row.addWidget(path_edit)
-    file_row.addWidget(browse)
-    form.addRow(use_svg)
-    form.addRow("SVG file path:", file_row)
-    form.addRow(use_object)
-    form.addRow("Select an object:", object_combo)
-    outline_only = QtWidgets.QCheckBox("Extract the outmost contour only")
-    outline_only.setChecked(True)
-    form.addRow(outline_only)
     form.addRow("Plane view (only for 3D objects):", view_combo)
+    outline_only = QtWidgets.QCheckBox("Extract the outmost contour only")
+    form.addRow(outline_only)
 
-    use_svg.setChecked(True)
     for obj in Gui.Selection.getSelection()[:1]:    # preselect what was clicked
         if obj in objects:
             object_combo.setCurrentIndex(objects.index(obj))
@@ -113,13 +141,12 @@ def prompt_parameters():
     use_object.setEnabled(bool(objects))
 
     def update_enabled():
-        from_svg = use_svg.isChecked()
-        path_edit.setEnabled(from_svg)
-        browse.setEnabled(from_svg)
-        object_combo.setEnabled(not from_svg)
+        source_stack.setCurrentIndex(1 if use_object.isChecked() else
+                                     2 if use_svg.isChecked() else 0)
         index = object_combo.currentIndex()
         # A sketch is already flat, so it has no view direction to choose
-        view_combo.setEnabled(not from_svg and index >= 0 and not is_sketch(objects[index]))
+        view_combo.setEnabled(use_object.isChecked() and index >= 0
+                              and not is_sketch(objects[index]))
 
     def choose_file():
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -128,12 +155,14 @@ def prompt_parameters():
             path_edit.setText(path)
 
     use_svg.toggled.connect(lambda _: update_enabled())
+    use_object.toggled.connect(lambda _: update_enabled())
     object_combo.currentIndexChanged.connect(lambda _: update_enabled())
     browse.clicked.connect(lambda _=False: choose_file())
     update_enabled()
 
     unit = QtWidgets.QComboBox()
     unit.addItems(list(UNIT_TO_MM))
+    unit.setCurrentText(default_unit())
     form.addRow("Unit of measure:", unit)
 
     def spin(label, value, low, high, decimals=3):
@@ -144,16 +173,53 @@ def prompt_parameters():
         form.addRow(label, box)
         return box
 
-    scale = spin("Scale factor (1 = none):", 1.0, 0.0, 1000.0)
+    fit_arcs = QtWidgets.QCheckBox("Fit arcs and circles to curved parts")
+    fit_arcs.setChecked(True)
+    form.addRow(fit_arcs)
+
+    indent = " " * 6
+    rows, unit_labels = {}, []    # boxes that are followed by the unit
+
+    def with_unit(label, box, padding):
+        box.setFixedWidth(box.fontMetrics().horizontalAdvance("0000.000") + padding)
+        holder = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        suffix = QtWidgets.QLabel()
+        row.addWidget(box)
+        row.addWidget(suffix)
+        row.addStretch()
+        form.addRow(label, holder)
+        rows[box] = holder
+        unit_labels.append(suffix)
+        return box
+
+    def length_spin(label):
+        box = QtWidgets.QDoubleSpinBox()
+        box.setDecimals(3)
+        box.setRange(0.0, 9999.999)
+        return with_unit(label, box, 40)
+
+    merge = length_spin("Merge segments smaller than (0=no merge):")
+    angle = spin(indent + "Maximum merge angle (degrees):", DEFAULT_MAX_BEND_DEG, 0.0, 180.0, 1)
+    close_gap = length_spin("Close gaps smaller than (0=none):")
+    scale = spin("Scale factor (1=none):", 1.0, 0.0, 1000.0)
 
     def limit_box(label):
         box = QtWidgets.QLineEdit()
         box.setPlaceholderText("no limit")
-        form.addRow(label, box)
-        return box
+        return with_unit(label, box, 24)
 
-    max_x = limit_box("Maximum X width:")
-    max_y = limit_box("Maximum Y height:")
+    max_x = limit_box(indent + "Maximum X width:")
+    max_y = limit_box(indent + "Maximum Y height:")
+
+    def update_units(name):    # each unit has its own sensible gap default
+        for suffix in unit_labels:
+            suffix.setText(name)
+        close_gap.setValue(DEFAULT_CLOSE_GAP[name])
+
+    unit.currentTextChanged.connect(update_units)
+    update_units(unit.currentText())
 
     def update_limits():    # limits and scale are alternative ways to set the size
         for box in (max_x, max_y):
@@ -171,12 +237,10 @@ def prompt_parameters():
             raise ValueError(text)
         return value
 
-    merge = spin("Merge segments shorter than (0 = no merging):", 0.0, 0.0, 100000.0)
-    angle = spin("Maximum merge angle (degrees):", DEFAULT_MAX_BEND_DEG, 0.0, 180.0, 1)
-
-    fit_arcs = QtWidgets.QCheckBox("Fit arcs and circles to curved parts")
-    fit_arcs.setChecked(True)
-    form.addRow(fit_arcs)
+    recenter = QtWidgets.QCheckBox("Re-Center the Sketch")
+    form.addRow(recenter)
+    align = QtWidgets.QCheckBox("Add V/H constraints to the sketch")
+    form.addRow(align)
 
     hints = {
         outline_only: "On: only the external contour will be extracted.\n"
@@ -184,6 +248,10 @@ def prompt_parameters():
                       "     No fills or hidden edges would be extracted.",
         fit_arcs: "On: curved runs become true arcs and circles.\n"
                   "Off: the outline is made of straight lines only.",
+        close_gap: "Loose ends closer than this are joined. 0 leaves gaps as they are.",
+        recenter: "On: the sketch is moved so its center is at 0,0.\n"
+                  "Off: it stays where the source is.",
+        align: "Adds horizontal and vertical constraints to lines and aligned points.",
         use_svg: "Extract the contour from an SVG image file.",
         use_object: "Extract the contour from a sketch, solid, wire or mesh.",
         path_edit: "Browse the path to the SVG image file.",
@@ -193,15 +261,17 @@ def prompt_parameters():
         scale: "1 = no scaling, 2 = double, 0.5 = half.\n"
                "Any value other than 1 disables the X/Y limits.\n"
                "Values greater than 1 scale up; values less than 1 scale down.",
-        max_x: "Width to fit the contour into. Leave blank for no limit.",
-        max_y: "Height to fit the contour into. Leave blank for no limit.",
+        max_x: "Exact width of the result. Alone, the height follows in proportion;\n"
+               "with a height too, the image is stretched to fit both.",
+        max_y: "Exact height of the result. Alone, the width follows in proportion;\n"
+               "with a width too, the image is stretched to fit both.",
         merge: "Segments shorter than this length are merged. 0 turns merging off.",
         angle: "Used for merging curves and indicates the steepest angle a merged segment may replace.\n"
                "Lower values keep curves smoother, while larger values 'square' the curves up.",
     }
     for widget, text in hints.items():
         widget.setToolTip(text)
-        label = form.labelForField(widget)    # also show it over the label
+        label = form.labelForField(rows.get(widget, widget))    # also show it over the label
         if label:
             label.setToolTip(text)
 
@@ -210,7 +280,9 @@ def prompt_parameters():
     form.addRow(buttons)
 
     def validate():
-        if use_svg.isChecked() and not os.path.isfile(path_edit.text()):
+        if not (use_object.isChecked() or use_svg.isChecked()):
+            message = "Please choose what to extract contour from."
+        elif use_svg.isChecked() and not os.path.isfile(path_edit.text()):
             message = "Please choose an SVG file."
         elif scale.value() <= 0.0:
             message = "The scale factor must be greater than 0."
@@ -242,6 +314,9 @@ def prompt_parameters():
         "fit_arcs": fit_arcs.isChecked(),
         "outline_only": outline_only.isChecked(),
         "scale": scale.value(),
+        "close_gap": close_gap.value(),
+        "recenter": recenter.isChecked(),
+        "align": align.isChecked(),
         "max_x": read_limit(max_x),
         "max_y": read_limit(max_y),
     }
@@ -540,7 +615,7 @@ def read_sketch(sketch, limits):
     for s in shapes:
         b = s.BoundBox
         corners += [(b.XMin, b.YMin), (b.XMax, b.YMax)]
-    deflection = max(SNAP_MM / 5.0 / fit_factor(corners, limits, 1.0), 1e-6)
+    deflection = max(SNAP_MM / 5.0 / max(fit_factors(corners, limits, 1.0)), 1e-6)
 
     pieces = []
     for shape in shapes:
@@ -712,7 +787,7 @@ def read_object(obj, view, limits, outline_only):
         b = shape.BoundBox
         low, high = (b.XMin, b.YMin, b.ZMin), (b.XMax, b.YMax, b.ZMax)
         extent = [(low[i], low[j]), (high[i], high[j])]
-    fit = fit_factor(extent, limits, 1.0)
+    fit = max(fit_factors(extent, limits, 1.0))
     tolerance = max(SNAP_MM / 2.0 / fit, 1e-5)    # tessellation accuracy
 
     if shape is not None:
@@ -782,24 +857,27 @@ def distance(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def fit_factor(points, limits, default):
+def fit_factors(points, limits, default):
     """
-    Factor that makes 'points' fit 'limits' = (max width, max height) in mm.
-    Either limit may be None; 'default' is returned when both are.
+    (x factor, y factor) that give 'points' the sizes in 'limits' = (width, height)
+    in mm. One limit keeps the proportions; two stretch to match both exactly.
+    With no limit both factors are 'default'.
     """
-    ratios = []
+    factors = [None, None]
     for axis, limit in enumerate(limits):
         size = max(p[axis] for p in points) - min(p[axis] for p in points)
         if limit is not None and size > 1e-9:
-            ratios.append(limit / size)
-    return min(ratios) if ratios else default
+            factors[axis] = limit / size
+    found = [f for f in factors if f is not None]
+    other = found[0] if found else default
+    return tuple(other if f is None else f for f in factors)
 
 
-def center_and_resize(points, factor):
-    """Return a function that centers 'points' on the origin and resizes by 'factor'."""
+def center_and_resize(points, factors):
+    """Return a function that centers 'points' on the origin and resizes by 'factors'."""
     xs, ys = [p[0] for p in points], [p[1] for p in points]
     cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
-    return lambda p: ((p[0] - cx) * factor, (p[1] - cy) * factor)
+    return lambda p: ((p[0] - cx) * factors[0], (p[1] - cy) * factors[1])
 
 
 def thin_points(pts, spacing):
@@ -908,6 +986,84 @@ def remove_bridges(adjacency):
         adjacency[v].discard(u)
 
 
+def close_gaps(nodes, adjacency, gap):
+    """
+    Join loose ends that are less than 'gap' apart with a straight segment:
+    first to another loose end, otherwise to the nearest other line.
+    """
+    if gap <= 0:
+        return
+
+    def own_chain(end):
+        """Nodes from a loose end up to the next junction or end, and the length."""
+        chain, length = [end], 0.0
+        while len(chain) == 1 or len(adjacency[chain[-1]]) == 2:
+            following = [n for n in adjacency[chain[-1]] if n not in chain]
+            if not following:
+                break
+            length += distance(nodes[chain[-1]], nodes[following[0]])
+            chain.append(following[0])
+        return set(chain), length
+
+    def connect(a, b):
+        adjacency[a].add(b)
+        adjacency[b].add(a)
+
+    ends = sorted((n for n in range(len(nodes)) if len(adjacency[n]) == 1),
+                  key=lambda n: nodes[n])
+    pairs = []
+    for k, a in enumerate(ends):
+        for b in ends[k + 1:]:
+            if nodes[b][0] - nodes[a][0] >= gap:
+                break
+            if distance(nodes[a], nodes[b]) < gap:
+                pairs.append((distance(nodes[a], nodes[b]), a, b))
+    for d, a, b in sorted(pairs):
+        if len(adjacency[a]) != 1 or len(adjacency[b]) != 1 or b in adjacency[a]:
+            continue
+        chain, length = own_chain(a)
+        if b in chain and length <= 1.5 * d:    # a short dash, not a broken loop
+            continue
+        connect(a, b)
+
+    for a in ends:
+        if len(adjacency[a]) != 1:
+            continue
+        chain, _ = own_chain(a)
+        point, best = nodes[a], None
+        for u in range(len(nodes)):
+            for v in adjacency[u]:
+                if v < u or u in chain and v in chain:
+                    continue
+                (ux, uy), (vx, vy) = nodes[u], nodes[v]
+                dx, dy = vx - ux, vy - uy
+                size = dx * dx + dy * dy
+                t = 0.0
+                if size > 0:
+                    t = max(0.0, min(1.0, ((point[0] - ux) * dx + (point[1] - uy) * dy) / size))
+                spot = (ux + t * dx, uy + t * dy)
+                d = distance(point, spot)
+                if d < gap and (best is None or d < best[0]):
+                    best = (d, u, v, spot)
+        if best is None:
+            continue
+        _, u, v, spot = best
+        if distance(spot, nodes[u]) <= SNAP_MM:
+            target = u
+        elif distance(spot, nodes[v]) <= SNAP_MM:
+            target = v
+        else:    # split the line so there is a point to connect to
+            target = len(nodes)
+            nodes.append(spot)
+            adjacency.append(set())
+            adjacency[u].discard(v)
+            adjacency[v].discard(u)
+            connect(u, target)
+            connect(target, v)
+        if target != a:
+            connect(a, target)
+
+
 def trace_outer(start, nodes, adjacency):
     """Walk the outside of a connected group, starting at its leftmost node."""
     def angle(a, b):
@@ -942,9 +1098,10 @@ def inside(point, loop):
     return result
 
 
-def outer_contours(segments):
+def outer_contours(segments, gap=0.0):
     """Return the outermost closed loops formed by the segments."""
     nodes, adjacency = build_graph(segments)
+    close_gaps(nodes, adjacency, gap)
     remove_bridges(adjacency)
 
     loops, seen = [], set()
@@ -968,12 +1125,13 @@ def outer_contours(segments):
     return outer
 
 
-def all_paths(segments):
+def all_paths(segments, gap=0.0):
     """
     Every line of the drawing as polylines: [points, closed]. Polylines are cut
     where three or more lines meet. Closed ones don't repeat the first point.
     """
     nodes, adjacency = build_graph(segments)
+    close_gaps(nodes, adjacency, gap)
     used, paths = set(), []
 
     def walk(a, b):
@@ -1046,8 +1204,7 @@ def merge_short_segments(state, threshold, max_bend):
     """
     Merge segments shorter than 'threshold' into a neighbor (shorter one first),
     unless that would replace more than 'max_bend' degrees of the outline.
-    Ends of open paths never move. The state carries over between calls, so the
-    angle limit applies in total.
+    Ends of open paths never move.
     """
     verts, turns, absorbed, closed = state
     limit = math.inf if max_bend >= 180.0 else max_bend
@@ -1314,18 +1471,106 @@ def join_paths(sketch, outlines, ids):
     return joints
 
 
+# ================= V/H CONSTRAINTS =================
+def add_alignment_constraints(sketch, geo_ids):
+    """
+    Horizontal/vertical constraints on level and plumb lines, and between points
+    (line ends, arc ends, centers) that share a height or a column.
+    Returns the number of constraints kept.
+    """
+    points, node_of, lines = [], {}, []    # points: (geo, position, x, y)
+
+    def node(geo_id, number):
+        p = sketch.getPoint(geo_id, number)
+        key = (round(p.x, 6), round(p.y, 6))    # joined ends count once
+        if key not in node_of:
+            node_of[key] = len(points)
+            points.append((geo_id, number, p.x, p.y))
+        return node_of[key]
+
+    for geo_id in geo_ids:
+        kind = type(sketch.Geometry[geo_id]).__name__
+        if kind == "LineSegment":
+            lines.append((geo_id, node(geo_id, 1), node(geo_id, 2)))
+        elif kind == "ArcOfCircle":
+            for number in (1, 2, 3):
+                node(geo_id, number)
+        elif kind == "Circle":
+            node(geo_id, 3)
+
+    new = []
+    # One family of links per direction; never link two already linked points
+    for name, axis in (("Horizontal", 3), ("Vertical", 2)):
+        parent = list(range(len(points)))
+
+        def find(n):
+            while parent[n] != n:
+                parent[n] = parent[parent[n]]
+                n = parent[n]
+            return n
+
+        other = 5 - axis
+        for geo_id, a, b in lines:
+            if (abs(points[a][axis] - points[b][axis]) <= ALIGN_TOL_MM
+                    and abs(points[a][other] - points[b][other]) > ALIGN_TOL_MM
+                    and find(a) != find(b)):
+                new.append(Sketcher.Constraint(name, geo_id))
+                parent[find(a)] = find(b)
+        first = None
+        for n in sorted(range(len(points)), key=lambda k: points[k][axis]):
+            if first is None or points[n][axis] - points[first][axis] > ALIGN_TOL_MM:
+                first = n
+            elif find(n) != find(first):
+                new.append(Sketcher.Constraint(name, points[first][0], points[first][1],
+                                               points[n][0], points[n][1]))
+                parent[find(n)] = find(first)
+
+    if not new:
+        return 0
+    before = sketch.ConstraintCount
+    sketch.addConstraint(new)
+
+    # Curves can make a few of these redundant or impossible: remove those
+    for _ in range(20):
+        status = sketch.solve()
+        bad = set()
+        for name in ("RedundantConstraints", "PartiallyRedundantConstraints",
+                     "ConflictingConstraints", "MalformedConstraints"):
+            bad.update(getattr(sketch, name, []))    # numbered from 1
+        bad = sorted((n - 1 for n in bad if n - 1 >= before), reverse=True)
+        if not bad:
+            if status == 0:
+                break
+            bad = list(range(sketch.ConstraintCount - 1, before - 1, -1))
+        for index in bad:
+            sketch.delConstraint(index)
+    return sketch.ConstraintCount - before
+
+
 # ================= MAIN =================
 def process(pieces, merge_mm, max_bend, scale, thin_outline=False, source_mm=1.0,
-            limits=(None, None), outline_only=True):
+            limits=(None, None), outline_only=True, gap_mm=0.0):
     """
     pieces: (is_curve, points) in source coordinates; source_mm is mm per source unit.
-    Returns a list of [points, closed] paths in mm.
+    Returns (paths, home): [points, closed] paths in mm centered on 0,0, and the
+    position (mm) that center had in the source.
     """
     all_pts = [p for _, pts in pieces for p in pts]
     if not all_pts:
         raise RuntimeError("No usable geometry found in the source.")
 
-    place = center_and_resize(all_pts, fit_factor(all_pts, limits, source_mm))
+    # Remembers how results map back to the source: result = (source - origin) * zoom
+    origin, zoom = [0.0, 0.0], [1.0, 1.0]
+
+    def centering(points, factors):
+        for axis in (0, 1):
+            values = [p[axis] for p in points]
+            origin[axis] += (max(values) + min(values)) / 2 / zoom[axis]
+            zoom[axis] *= factors[axis]
+        return center_and_resize(points, factors)
+
+    place = centering(all_pts, fit_factors(all_pts, limits, source_mm))
+    gap = gap_mm / max(scale, 1e-9)    # the gap is measured on the finished sketch
     # Finer resolution when scaling up, so curves stay smooth afterwards
     spacing = FLATNESS_MM / max(scale, 1.0)
 
@@ -1337,12 +1582,12 @@ def process(pieces, merge_mm, max_bend, scale, thin_outline=False, source_mm=1.0
         segments.extend((a, b) for a, b in zip(pts, pts[1:]) if distance(a, b) > 1e-9)
 
     if outline_only:
-        paths = [[loop, True] for loop in outer_contours(segments)]
+        paths = [[loop, True] for loop in outer_contours(segments, gap)]
         if not paths:
             raise RuntimeError(
-                "No closed outline found. Close the gaps in the source, or raise SNAP_MM.")
+                "No closed outline found. Try a larger 'Close gaps smaller than' value.")
     else:
-        paths = all_paths(segments)
+        paths = all_paths(segments, gap)
         # Drop tiny whiskers left where contours nearly touch
         ends = [p for pts, closed in paths if not closed for p in (pts[0], pts[-1])]
         paths = [[pts, closed] for pts, closed in paths
@@ -1353,7 +1598,7 @@ def process(pieces, merge_mm, max_bend, scale, thin_outline=False, source_mm=1.0
 
     def resize(factor_points):
         points = [p for pts, _ in paths for p in pts]
-        move = center_and_resize(points, fit_factor(points, limits, factor_points))
+        move = centering(points, fit_factors(points, limits, factor_points))
         for path in paths:
             path[0] = [move(p) for p in path[0]]
 
@@ -1366,14 +1611,12 @@ def process(pieces, merge_mm, max_bend, scale, thin_outline=False, source_mm=1.0
     states = [new_state(pts, closed) for pts, closed in paths]
 
     for state in states:
-        merge_short_segments(state, merge_mm, max_bend)
-    for state in states:
         state[0] = [(x * scale, y * scale) for x, y in state[0]]
         merge_short_segments(state, merge_mm, max_bend)
     paths = [[state[0], state[3]] for state in states]
     if limits != (None, None):    # merging may have shifted an extreme point slightly
         resize(1.0)
-    return paths
+    return paths, (origin[0] * source_mm, origin[1] * source_mm)
 
 
 def line(a, b):
@@ -1404,17 +1647,31 @@ def main():
         pieces = (read_sketch(source, limits) if flat
                   else read_object(source, params["view"], limits, outline_only))
 
-    paths = process(pieces, params["merge"] * factor, params["angle"], scale,
+    paths, home = process(pieces, params["merge"] * factor, params["angle"], scale,
                     thin_outline=solid, source_mm=source_mm, limits=limits,
-                    outline_only=outline_only)
+                    outline_only=outline_only,
+                    gap_mm=params.get("close_gap", 0.0) * factor)
     # Centering works on loops: an open path is walked there and back
     loops = [pts if closed else pts + pts[-2:0:-1] for pts, closed in paths]
-    _, axis_lines, offset = center_on_axes(loops)
-    paths = [[[(x + offset[0], y + offset[1]) for x, y in pts], closed] for pts, closed in paths]
+    _, axis_lines, offset = center_on_axes(loops)    # offset: crossing -> 0,0
+    if params.get("recenter", False):
+        move = offset
+        axis_move = (0.0, 0.0)
+    else:    # leave the shapes where the source is
+        move = home
+        axis_move = (home[0] - offset[0], home[1] - offset[1])
+
+    def shifted(p, by):
+        return (p[0] + by[0], p[1] + by[1])
+
+    paths = [[[shifted(p, move) for p in pts], closed] for pts, closed in paths]
+    axis_lines = [(shifted(a, axis_move), shifted(b, axis_move)) for a, b in axis_lines]
+    handle = (0.0, 0.0) if params.get("recenter", False) else (home[0] - offset[0],
+                                                              home[1] - offset[1])
 
     safe_name = re.sub(r'[^A-Za-z0-9_]', '_', source_name) or "Image"
     doc = App.ActiveDocument or App.newDocument(f"{safe_name}_Doc")
-    sketch = doc.addObject("Sketcher::SketchObject", f"{safe_name}_Shapes")
+    sketch = doc.addObject("Sketcher::SketchObject", f"{safe_name}_Contour")
     if flat:    # same plane as the source
         sketch.Placement = world_adjustment(source).multiply(source.Placement)
     elif solid and params["view"] == "Front (XZ)":
@@ -1434,19 +1691,32 @@ def main():
 
     if ADD_BOUNDING_BOX and None not in limits:
         hx, hy = limits[0] / 2.0, limits[1] / 2.0
-        ox, oy = offset    # the box moves with the image
+        xs = [p[0] for pts, _ in paths for p in pts]
+        ys = [p[1] for pts, _ in paths for p in pts]
+        ox, oy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2    # box around the image
         corners = [(ox - hx, oy - hy), (ox + hx, oy - hy), (ox + hx, oy + hy), (ox - hx, oy + hy)]
         sketch.addGeometry([line(corners[i], corners[(i + 1) % 4]) for i in range(4)], True)
     axis_ids = sketch.addGeometry([line(a, b) for a, b in axis_lines], True)
 
-    # Handle point where the two lines cross (the origin), held on both lines.
+    # Handle point where the two lines cross, held on both lines.
     # Select the whole sketch and drag it to move everything together.
-    point_id = sketch.addGeometry(Part.Point(App.Vector(0, 0, 0)), True)
+    point_id = sketch.addGeometry(Part.Point(App.Vector(handle[0], handle[1], 0)), True)
     sketch.addConstraint([Sketcher.Constraint("PointOnObject", point_id, 1, line_id)
                           for line_id in axis_ids])
 
     # Last step, on the final outline: join the pieces that meet
     sketch.addConstraint(join_paths(sketch, outlines, contour_ids))
+
+    if params.get("align", False):
+        # The contour, then the construction lines (each only gets its own H/V)
+        count = add_alignment_constraints(sketch, contour_ids)
+        App.Console.PrintMessage(f"Added {count} horizontal/vertical constraints.\n")
+        for geo_id in range(len(contour_ids), point_id):
+            a, b = sketch.getPoint(geo_id, 1), sketch.getPoint(geo_id, 2)
+            for name, flat_by, long_by in (("Horizontal", a.y - b.y, a.x - b.x),
+                                           ("Vertical", a.x - b.x, a.y - b.y)):
+                if abs(flat_by) <= ALIGN_TOL_MM < abs(long_by):
+                    sketch.addConstraint(Sketcher.Constraint(name, geo_id))
 
     doc.recompute()
     xs = [p[0] for pts, _ in paths for p in pts]
@@ -1464,5 +1734,5 @@ def main():
 try:
     main()
 except Exception as error:
-    App.Console.PrintError(f"Extract Shapes: {error}\n")
-    QtWidgets.QMessageBox.critical(Gui.getMainWindow(), "Extract Shapes", str(error))
+    App.Console.PrintError(f"Contour to Sketch: {error}\n")
+    QtWidgets.QMessageBox.critical(Gui.getMainWindow(), "Contour to Sketch", str(error))
