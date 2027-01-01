@@ -1,8 +1,8 @@
 # **Contour_to_Sketch.FCMacro**
 
 <p>
-<img src="https://raw.githubusercontent.com/COGNITIVA-PRO/FreeCAD-macros/refs/heads/main/Contour_to_Sketch_icon.png" alt="Contour_to_Sketch_icon.png" width="256" align="left">
-This FreeCAD macro is used to extract the projected shape (contour) of a 3D object or an SVG image file and store it in a new sketch1. It was developed and tested using FreeCAD 26.3 and is very useful for extracting geometries from imported STL or 3MF objects or from an SVG file.</p>
+<img src="https://raw.githubusercontent.com/COGNITIVA-PRO/FreeCAD-macros/refs/heads/main/Extract_shapes_icon.png" alt="Contour_to_Sketch_icon.png" width="256" align="left">
+Use this FreeCAD macro to extract the projected shape (contour) of a 3D object or an SVG image file and store it in a new sketch1. It was developed and tested using FreeCAD 26.3 and is very useful for extracting geometries from imported STL or 3MF objects or from an SVG file.</p>
 
 The resulting sketch will be created using simple geometries (no B-splines). Additionally, it will always have two construction geometry lines running between the farthest top-bottom and left-right edges, with their intersection serving as the reference center. While some effort is made to determine these edges accurately, some complex figures may appear off-center (eccentric).
 
@@ -105,7 +105,7 @@ When processing text, the source type also matters:
     Both display an "H" on screen, but the macro can only process the second. With the first, it finds nothing to trace and reports "No usable geometry found in the source.". <u>If the file also contains other shapes, the text is silently omitted</u>.
     To check how desired text is stored in an SVG file, open it in Notepad and search for `<text>`. If it is there, open the file in Inkscape, select the text, use **Path → Object to Path**, and save it before submitting it to the macro.
 
-### Extracting contours from complex images or 3D objects
+## Extracting contours from complex images or 3D objects
 
 The algorithm attempts to extract all visible edges from the object's specified plane view. Because this is always a 2D projection from the selected plane perspective, complex SVG pictures or 3D objects with multiple edges at different heights will result in a potentially complex, flat sketch that can be difficult to manipulate in the Sketcher workbench. Working with several simpler sketches in FreeCAD is faster than working with a single, feature-rich, complex one, and is less prone to issues that cause errors when building features. That said, if the source is a complex SVG or a multi-level 3D object, you may want to simplify it first.
 
