@@ -1,8 +1,8 @@
 # **Contour_to_Sketch.FCMacro**
 
 <p>
-<img src="https://raw.githubusercontent.com/COGNITIVA-PRO/FreeCAD-macros/refs/heads/main/Extract_shapes_icon.png" alt="Contour_to_Sketch_icon.png" width="256" align="left">
-Use this FreeCAD macro to extract the projected shape (contour) of a 3D object or an SVG image file and store it in a new sketch1. It was developed and tested using FreeCAD 26.3 and is very useful for extracting geometries from imported STL or 3MF objects or from an SVG file.</p>
+<img src="https://raw.githubusercontent.com/COGNITIVA-PRO/FreeCAD-macros/refs/heads/main/Contour_to_Sketch_icon.png" alt="Contour_to_Sketch_icon.png" width="256" align="left">
+This FreeCAD macro is used to extract the projected shape (contour) of a 3D object or an SVG image file and store it in a new sketch1. It was developed and tested using FreeCAD 26.3 and is very useful for extracting geometries from imported STL or 3MF objects or from an SVG file.</p>
 
 The resulting sketch will be created using simple geometries (no B-splines). Additionally, it will always have two construction geometry lines running between the farthest top-bottom and left-right edges, with their intersection serving as the reference center. While some effort is made to determine these edges accurately, some complex figures may appear off-center (eccentric).
 
